@@ -74,8 +74,7 @@ WantedBy=multi-user.target
 </dict></plist>
 `, xmlText(p.Binary), xmlText(p.Config), xmlText(p.Log), xmlText(p.Log))
 	default:
-		// The console binary is hosted by Task Scheduler, not registered with sc.exe.
-		return fmt.Sprintf("$ErrorActionPreference = 'Continue'\nwhile ($true) {\n & %s run --config %s >> %s 2>&1\n Start-Sleep -Seconds 5\n}\n", PSQuote(p.Binary), PSQuote(p.Config), PSQuote(p.Log))
+		return fmt.Sprintf(`"%s" run --config "%s"`, p.Binary, p.Config)
 	}
 }
 
@@ -121,7 +120,7 @@ func (m *Manager) Install(source string, cfg Config) error {
 		return err
 	}
 	if m.Platform == "windows" {
-		if err := m.powershell("if (Get-ScheduledTask -TaskName 'Waker Agent' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName 'Waker Agent' }"); err != nil {
+		if err := m.powershell("if (Get-Service -Name 'WakerAgent' -ErrorAction SilentlyContinue) { Stop-Service -Name 'WakerAgent' -Force }; if (Get-ScheduledTask -TaskName 'Waker Agent' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName 'Waker Agent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'Waker Agent' -Confirm:$false }"); err != nil {
 			return err
 		}
 	}
@@ -135,11 +134,19 @@ func (m *Manager) Install(source string, cfg Config) error {
 		return err
 	}
 	if m.Platform == "windows" {
-		scriptPath := filepath.Join(m.Paths.Dir, "start-agent.ps1")
-		if err := WritePrivate(scriptPath, []byte(ServiceDefinition(m.Platform, m.Paths))); err != nil {
-			return err
-		}
-		script := fmt.Sprintf(`$a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument %s; $t = New-ScheduledTaskTrigger -AtStartup; $p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; Register-ScheduledTask -TaskName 'Waker Agent' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName 'Waker Agent'`, PSQuote(`-NoProfile -ExecutionPolicy Bypass -File "`+scriptPath+`"`))
+		binPath := ServiceDefinition(m.Platform, m.Paths)
+		script := fmt.Sprintf(`$bin = %s
+if (Get-Service -Name 'WakerAgent' -ErrorAction SilentlyContinue) {
+  & sc.exe config 'WakerAgent' binPath= $bin start= auto DisplayName= 'Waker Agent' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'sc.exe config failed' }
+} else {
+  New-Service -Name 'WakerAgent' -BinaryPathName $bin -DisplayName 'Waker Agent' -StartupType Automatic -Description 'Waker remote sleep agent' | Out-Null
+}
+& sc.exe failure 'WakerAgent' reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'sc.exe failure failed' }
+Remove-NetFirewallRule -DisplayName 'Waker Agent' -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName 'Waker Agent' -Direction Inbound -Protocol TCP -LocalPort %d -LocalAddress %s -Action Allow | Out-Null
+Start-Service -Name 'WakerAgent'`, PSQuote(binPath), cfg.Port, PSQuote(cfg.Bind))
 		return m.powershell(script)
 	}
 	if err := os.MkdirAll(filepath.Dir(m.Paths.Service), 0755); err != nil {
@@ -167,7 +174,7 @@ func (m *Manager) Stop() error {
 		// bootout removes the registration; install bootstraps it again.
 		return m.Run("/bin/sh", "-c", "if launchctl print "+ShellQuote(m.domain()+"/com.waker.agent")+" >/dev/null 2>&1; then launchctl bootout "+ShellQuote(m.domain())+" "+ShellQuote(m.Paths.Service)+"; fi")
 	case "windows":
-		return m.powershell("Stop-ScheduledTask -TaskName 'Waker Agent'")
+		return m.powershell("Stop-Service -Name 'WakerAgent' -Force")
 	default:
 		return fmt.Errorf("unsupported OS %s", m.Platform)
 	}
@@ -179,7 +186,7 @@ func (m *Manager) Status() error {
 	case "darwin":
 		return m.Run("launchctl", "print", m.domain()+"/com.waker.agent")
 	case "windows":
-		return m.powershell("Get-ScheduledTask -TaskName 'Waker Agent'; Get-ScheduledTaskInfo -TaskName 'Waker Agent'")
+		return m.powershell("Get-Service -Name 'WakerAgent' | Format-List Name, DisplayName, Status, StartType")
 	default:
 		return fmt.Errorf("unsupported OS %s", m.Platform)
 	}
@@ -211,10 +218,7 @@ func (m *Manager) Uninstall() error {
 			return err
 		}
 	case "windows":
-		if err := m.Stop(); err != nil {
-			return err
-		}
-		if err := m.powershell("Unregister-ScheduledTask -TaskName 'Waker Agent' -Confirm:$false"); err != nil {
+		if err := m.powershell("if (Get-Service -Name 'WakerAgent' -ErrorAction SilentlyContinue) { Stop-Service -Name 'WakerAgent' -Force; & sc.exe delete 'WakerAgent' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'sc.exe delete failed' } }; if (Get-ScheduledTask -TaskName 'Waker Agent' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName 'Waker Agent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'Waker Agent' -Confirm:$false }; Remove-NetFirewallRule -DisplayName 'Waker Agent' -ErrorAction SilentlyContinue"); err != nil {
 			return err
 		}
 	default:

@@ -135,7 +135,7 @@ func PathsFor(platform, home, programData string) Paths {
 			programData = `C:\ProgramData`
 		}
 		dir := filepath.Join(programData, "Waker")
-		return Paths{dir, filepath.Join(dir, "waker-agent.exe"), filepath.Join(dir, "config.json"), "Waker Agent", filepath.Join(dir, "agent.log")}
+		return Paths{dir, filepath.Join(dir, "waker-agent.exe"), filepath.Join(dir, "config.json"), "WakerAgent", filepath.Join(dir, "agent.log")}
 	default:
 		dir := filepath.Join(home, ".local", "share", "waker-agent")
 		return Paths{dir, filepath.Join(home, ".local", "bin", "waker-agent"), filepath.Join(dir, "config.json"), filepath.Join(home, "Library", "LaunchAgents", "com.waker.agent.plist"), filepath.Join(dir, "agent.log")}

@@ -75,13 +75,32 @@ func newHandler(expectedToken string, suspend func() error) http.Handler {
 	return mux
 }
 
-func serve(bind string, port int, token string) error {
+func startServer(bind string, port int, token string) (*http.Server, <-chan error, error) {
 	addr := net.JoinHostPort(bind, fmt.Sprint(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
 	log.Printf("waker-agent sleep endpoint listening on http://%s", addr)
 	server := &http.Server{
 		Addr: addr, Handler: newHandler(token, suspendSystem),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 	}
-	return server.ListenAndServe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.Serve(ln)
+	}()
+	return server, errCh, nil
+}
+
+func serve(bind string, port int, token string) error {
+	if handled, err := runAsWindowsService(bind, port, token); handled || err != nil {
+		return err
+	}
+	_, errCh, err := startServer(bind, port, token)
+	if err != nil {
+		return err
+	}
+	return <-errCh
 }

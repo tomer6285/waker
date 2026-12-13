@@ -232,15 +232,53 @@ exit "${WAKER_FAIL:-0}"
 	}
 }
 func TestRemotePlatform(t *testing.T) {
-	for input, want := range map[string]string{"Linux\naarch64\n": "linux/arm64", "Darwin\nx86_64\n": "darwin/amd64"} {
+	for input, want := range map[string]string{
+		"Linux\naarch64\n":     "linux/arm64",
+		"Darwin\nx86_64\n":     "darwin/amd64",
+		"Windows_NT x86_64":    "windows/amd64",
+		"Windows_NT\nARM64\n":  "windows/arm64",
+	} {
 		p, a, err := ParsePlatform(input)
 		if err != nil || p+"/"+a != want {
 			t.Fatal(input, p, a, err)
 		}
 	}
-	for _, input := range []string{"Windows_NT x86_64", "Linux i386", "unexpected banner Linux arm64"} {
+	for _, input := range []string{"FreeBSD amd64", "Linux i386", "unexpected banner Linux arm64"} {
 		if _, _, err := ParsePlatform(input); err == nil {
 			t.Fatal("accepted", input)
+		}
+	}
+}
+
+func TestWindowsServiceAndFirewallCommands(t *testing.T) {
+	p := PathsFor("windows", "", t.TempDir())
+	source := filepath.Join(t.TempDir(), "waker-agent.exe")
+	if err := os.WriteFile(source, []byte("exe"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	m := Manager{Platform: "windows", Paths: p, Run: func(name string, args ...string) error {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return nil
+	}}
+	cfg := testConfig()
+	if err := m.Install(source, cfg); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{"WakerAgent", "sc.exe failure", "New-NetFirewallRule", "9876", cfg.Bind} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in Windows install calls:\n%s", want, joined)
+		}
+	}
+	calls = nil
+	if err := m.Uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	joined = strings.Join(calls, "\n")
+	for _, want := range []string{"sc.exe delete", "Remove-NetFirewallRule", "Waker Agent"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in Windows uninstall calls:\n%s", want, joined)
 		}
 	}
 }

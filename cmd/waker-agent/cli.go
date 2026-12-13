@@ -17,6 +17,16 @@ import (
 )
 
 func elevate() (bool, error) {
+	if runtime.GOOS == "windows" {
+		if isWindowsElevated() {
+			return false, nil
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return false, err
+		}
+		return true, elevateWindows(exe, os.Args[1:])
+	}
 	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
 		return false, nil
 	}
