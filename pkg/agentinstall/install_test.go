@@ -2,7 +2,6 @@ package agentinstall
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"net/http"
@@ -172,81 +171,6 @@ func TestVerifyDoesNotSleepOrFollowRedirects(t *testing.T) {
 	}
 	if err := Verify(context.Background(), u.Hostname(), port, "bad"); err == nil {
 		t.Fatal("unauthorized check accepted")
-	}
-}
-func TestRemoteTransferAndCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX SSH double")
-	}
-	dir := t.TempDir()
-	capture := filepath.Join(dir, "captured.json")
-	argsLog := filepath.Join(dir, "args")
-	t.Setenv("WAKER_CAPTURE", capture)
-	t.Setenv("WAKER_ARGS", argsLog)
-	ssh := `#!/bin/sh
-for last do :; done
-printf '%s\n' "$last" >> "$WAKER_ARGS"
-exec /bin/sh -c "$last"
-`
-	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(ssh), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	binary := filepath.Join(dir, "agent")
-	fake := `#!/bin/sh
-[ "$1" = setup ] || exit 2
-[ "$2" = --provision-file ] || exit 2
-[ "$4" = --no-pair ] || exit 2
-cp "$3" "$WAKER_CAPTURE"
-printf '%s' "$(dirname "$3")" > "$WAKER_CAPTURE.dir"
-exit "${WAKER_FAIL:-0}"
-`
-	_ = os.WriteFile(binary, []byte(fake), 0700)
-	r := Remote{Target: "target", Err: os.Stderr, Out: os.Stdout}
-	if err := r.Install(context.Background(), binary, "darwin", testConfig()); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got Config
-	if err := json.Unmarshal(b, &got); err != nil || got != testConfig() {
-		t.Fatal("provisioned config mismatch")
-	}
-	staged, _ := os.ReadFile(capture + ".dir")
-	if _, err := os.Stat(string(staged)); !os.IsNotExist(err) {
-		t.Fatal("staged credentials were not removed")
-	}
-	t.Setenv("WAKER_FAIL", "1")
-	if err := r.Install(context.Background(), binary, "darwin", testConfig()); err == nil {
-		t.Fatal("remote installation failure was swallowed")
-	}
-	staged, _ = os.ReadFile(capture + ".dir")
-	if _, err := os.Stat(string(staged)); !os.IsNotExist(err) {
-		t.Fatal("failed install retained staged credentials")
-	}
-	log, _ := os.ReadFile(argsLog)
-	if strings.Contains(string(log), testConfig().Token) {
-		t.Fatal("credential leaked to command arguments")
-	}
-}
-func TestRemotePlatform(t *testing.T) {
-	for input, want := range map[string]string{
-		"Linux\naarch64\n":     "linux/arm64",
-		"Darwin\nx86_64\n":     "darwin/amd64",
-		"Windows_NT x86_64":    "windows/amd64",
-		"Windows_NT\nARM64\n":  "windows/arm64",
-	} {
-		p, a, err := ParsePlatform(input)
-		if err != nil || p+"/"+a != want {
-			t.Fatal(input, p, a, err)
-		}
-	}
-	for _, input := range []string{"FreeBSD amd64", "Linux i386", "unexpected banner Linux arm64"} {
-		if _, _, err := ParsePlatform(input); err == nil {
-			t.Fatal("accepted", input)
-		}
 	}
 }
 

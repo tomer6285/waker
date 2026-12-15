@@ -2,91 +2,72 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
-	"unicode/utf16"
+	"time"
 
 	"github.com/tomer/waker/pkg/agentinstall"
 	"github.com/tomer/waker/pkg/config"
 )
 
-func TestSetupPairsAndPersistsOnlyAfterVerification(t *testing.T) {
-	for _, authorized := range []bool{true, false} {
-		t.Run(strconv.FormatBool(authorized), func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "hosts.yaml")
-			pair := filepath.Join(dir, "pair.json")
-			oldCfg := cfgFile
-			cfgFile = path
-			defer func() { cfgFile = oldCfg }()
-			token := strings.Repeat("b", 64)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/verify" || r.Method != "GET" {
-					t.Error("setup requested suspension")
-				}
-				if !authorized || r.Header.Get("Authorization") != "Bearer "+token {
-					w.WriteHeader(401)
-				}
-			}))
-			defer server.Close()
-			u, _ := url.Parse(server.URL)
-			port, _ := strconv.Atoi(u.Port())
-			cfg := &config.Config{Version: 1, Hosts: []config.HostConfig{{Name: "desktop", IP: u.Hostname(), MAC: "AA:BB:CC:DD:EE:FF", OnSleep: &config.SleepAction{Type: "ssh"}}}}
-			if err := cfg.Save(path); err != nil {
-				t.Fatal(err)
-			}
-			if err := agentinstall.WriteConfig(pair, agentinstall.Config{Bind: u.Hostname(), Port: port, Token: token}); err != nil {
-				t.Fatal(err)
-			}
-			cmd := newSetupCommand()
-			var output bytes.Buffer
-			cmd.SetOut(&output)
-			cmd.SetErr(&output)
-			cmd.SetArgs([]string{"desktop", "--pair-file", pair})
-			err := cmd.Execute()
-			if (err == nil) != authorized {
-				t.Fatalf("unexpected pairing result: %v", err)
-			}
-			saved, err := config.Load(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			host, _ := saved.FindHost("desktop")
-			if !authorized {
-				if host.OnSleep.Type != "ssh" {
-					t.Fatal("failed pairing changed host")
-				}
-				return
-			}
-			if host.OnSleep.Type != "agent" || host.OnSleep.TokenFile == "" || host.OnSleep.Token != "" || host.OnSleep.TokenEnv != "" {
-				t.Fatal("pairing did not save credential file reference")
-			}
-			credential, err := os.ReadFile(host.OnSleep.TokenFile)
-			if err != nil || strings.TrimSpace(string(credential)) != token {
-				t.Fatal("missing protected credential")
-			}
-			yaml, _ := os.ReadFile(path)
-			if strings.Contains(string(yaml), token) || strings.Contains(output.String(), token) {
-				t.Fatal("pairing leaked token")
-			}
-		})
+func waitForSetupBaseURL(t *testing.T, buf interface{ String() string }) string {
+	t.Helper()
+	re := regexp.MustCompile(`http://127\.0\.0\.1:\d+/[a-z0-9]+`)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if m := re.FindString(buf.String()); m != "" {
+			return m
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatalf("timed out waiting for setup URL in output:\n%s", buf.String())
+	return ""
 }
 
-func TestSetupWindowsModeUpdatesParsecCheckAndVerifies(t *testing.T) {
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+	ch chan struct{}
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	n, err := s.b.Write(p)
+	s.mu.Unlock()
+	select {
+	case s.ch <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestSetupServesScriptsAndPairsExistingHost(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hosts.yaml")
 	oldCfg := cfgFile
 	cfgFile = path
 	defer func() { cfgFile = oldCfg }()
+
+	oldDetect := detectSetupControllerIP
+	detectSetupControllerIP = func(bool) (string, error) { return "127.0.0.1", nil }
+	defer func() { detectSetupControllerIP = oldDetect }()
 
 	credPath := credentialPath(path, "wintop")
 	token := strings.Repeat("c", 64)
@@ -95,18 +76,18 @@ func TestSetupWindowsModeUpdatesParsecCheckAndVerifies(t *testing.T) {
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/verify" || r.Method != "GET" {
-			t.Error("setup requested suspension")
+		if r.URL.Path != "/verify" || r.Method != http.MethodGet {
+			t.Errorf("unexpected agent request: %s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer "+token {
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
 	u, _ := url.Parse(server.URL)
-	port, _ := strconv.Atoi(u.Port())
+	agentPort, _ := strconv.Atoi(u.Port())
 
 	cfg := &config.Config{
 		Version: 1,
@@ -122,33 +103,66 @@ func TestSetupWindowsModeUpdatesParsecCheckAndVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	out := &syncBuffer{ch: make(chan struct{}, 16)}
 	cmd := newSetupCommand()
-	var output bytes.Buffer
-	cmd.SetOut(&output)
-	cmd.SetErr(&output)
-	cmd.SetArgs([]string{"wintop", "--windows", "--port", strconv.Itoa(port)})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("windows setup failed: %v\n%s", err, output.String())
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"wintop", "--port", strconv.Itoa(agentPort), "--timeout", "10s"})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Execute()
+	}()
+
+	baseURL := waitForSetupBaseURL(t, out)
+
+	psResp, err := http.Get(baseURL + ".ps1")
+	if err != nil {
+		t.Fatalf("GET .ps1 failed: %v", err)
 	}
-	if !strings.Contains(output.String(), "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ") {
-		t.Fatalf("missing PowerShell one-liner in output:\n%s", output.String())
+	psBody, _ := io.ReadAll(psResp.Body)
+	psResp.Body.Close()
+	if psResp.StatusCode != http.StatusOK || !strings.Contains(string(psBody), "Get-Content -Path $sumsPath") {
+		t.Fatalf("unexpected .ps1 response (%d):\n%s", psResp.StatusCode, string(psBody))
 	}
-	if idx := strings.Index(output.String(), "-EncodedCommand "); idx != -1 {
-		b64 := strings.Fields(output.String()[idx+len("-EncodedCommand "):])[0]
-		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil || len(raw)%2 != 0 {
-			t.Fatalf("invalid encoded command: %v", err)
-		}
-		u16 := make([]uint16, len(raw)/2)
-		for i := range u16 {
-			u16[i] = binary.LittleEndian.Uint16(raw[i*2:])
-		}
-		decoded := string(utf16.Decode(u16))
-		if !strings.Contains(decoded, "Get-Content -Path $sumsPath") {
-			t.Fatalf("unexpected checksums parsing in decoded PowerShell:\n%s", decoded)
-		}
+
+	shResp, err := http.Get(baseURL + ".sh")
+	if err != nil {
+		t.Fatalf("GET .sh failed: %v", err)
 	}
-	if strings.Contains(output.String(), token) {
+	shBody, _ := io.ReadAll(shResp.Body)
+	shResp.Body.Close()
+	if shResp.StatusCode != http.StatusOK || !strings.Contains(string(shBody), "waker-agent_${OS}_${ARCH}") {
+		t.Fatalf("unexpected .sh response (%d):\n%s", shResp.StatusCode, string(shBody))
+	}
+
+	payload, _ := json.Marshal(setupCallback{
+		Hostname: "WINTOP-PC",
+		OS:       "windows",
+		Arch:     "amd64",
+		Bind:     u.Hostname(),
+		Port:     agentPort,
+		MAC:      "BC:A8:A6:A6:F3:65",
+	})
+	doneResp, err := http.Post(baseURL+"/done", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /done failed: %v", err)
+	}
+	doneResp.Body.Close()
+	if doneResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /done returned %d", doneResp.StatusCode)
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("irm %s.ps1 | iex", baseURL)) {
+		t.Fatalf("missing irm command in output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("curl -fsSL %s.sh | sh", baseURL)) {
+		t.Fatalf("missing curl command in output:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), token) {
 		t.Fatal("raw token leaked in output")
 	}
 
@@ -157,10 +171,147 @@ func TestSetupWindowsModeUpdatesParsecCheckAndVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	host, _ := saved.FindHost("wintop")
-	if host.OnSleep == nil || host.OnSleep.Type != "agent" || host.OnSleep.Port != port {
+	if host.OnSleep == nil || host.OnSleep.Type != "agent" || host.OnSleep.Port != agentPort {
 		t.Fatalf("unexpected on_sleep: %+v", host.OnSleep)
 	}
-	if len(host.Checks) != 2 || host.Checks[1].Type != "tcp" || host.Checks[1].Port != port {
-		t.Fatalf("expected parsec tcp check updated from 22 to %d, got %+v", port, host.Checks)
+	if len(host.Checks) != 1 || host.Checks[0].Type != "tcp" || host.Checks[0].Port != agentPort {
+		t.Fatalf("expected windows checks updated to [tcp:%d], got %+v", agentPort, host.Checks)
+	}
+}
+
+func TestSetupCreatesNewHostWithoutPriorAdd(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hosts.yaml")
+	oldCfg := cfgFile
+	cfgFile = path
+	defer func() { cfgFile = oldCfg }()
+
+	oldDetect := detectSetupControllerIP
+	detectSetupControllerIP = func(bool) (string, error) { return "127.0.0.1", nil }
+	defer func() { detectSetupControllerIP = oldDetect }()
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/verify" || r.Method != http.MethodGet {
+			t.Errorf("unexpected agent request: %s %s", r.Method, r.URL.Path)
+		}
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	agentPort, _ := strconv.Atoi(u.Port())
+
+	out := &syncBuffer{ch: make(chan struct{}, 16)}
+	cmd := newSetupCommand()
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"--timeout", "10s"})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Execute()
+	}()
+
+	baseURL := waitForSetupBaseURL(t, out)
+	payload, _ := json.Marshal(setupCallback{
+		Hostname: "macbook",
+		OS:       "darwin",
+		Arch:     "arm64",
+		Bind:     u.Hostname(),
+		Port:     agentPort,
+		MAC:      "aa:bb:cc:dd:ee:ff",
+	})
+	doneResp, err := http.Post(baseURL+"/done", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /done failed: %v", err)
+	}
+	doneResp.Body.Close()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out.String())
+	}
+
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := saved.FindHost("macbook")
+	if err != nil {
+		t.Fatalf("new host not saved: %v", err)
+	}
+	if host.IP != u.Hostname() || host.MAC != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("unexpected host identity: %+v", host)
+	}
+	if host.OnSleep == nil || host.OnSleep.Type != "agent" || host.OnSleep.Port != agentPort || host.OnSleep.TokenFile == "" {
+		t.Fatalf("unexpected on_sleep: %+v", host.OnSleep)
+	}
+	if _, err := os.ReadFile(host.OnSleep.TokenFile); err != nil {
+		t.Fatalf("missing credential file: %v", err)
+	}
+}
+
+func TestSetupDoesNotPersistWhenVerificationFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hosts.yaml")
+	oldCfg := cfgFile
+	cfgFile = path
+	defer func() { cfgFile = oldCfg }()
+
+	oldDetect := detectSetupControllerIP
+	detectSetupControllerIP = func(bool) (string, error) { return "127.0.0.1", nil }
+	defer func() { detectSetupControllerIP = oldDetect }()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	agentPort, _ := strconv.Atoi(u.Port())
+
+	cfg := &config.Config{Version: 1, Hosts: []config.HostConfig{{Name: "desktop", IP: u.Hostname(), MAC: "AA:BB:CC:DD:EE:FF", OnSleep: &config.SleepAction{Type: "ssh"}}}}
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	out := &syncBuffer{ch: make(chan struct{}, 16)}
+	cmd := newSetupCommand()
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetArgs([]string{"desktop", "--timeout", "10s"})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Execute()
+	}()
+
+	baseURL := waitForSetupBaseURL(t, out)
+	payload, _ := json.Marshal(setupCallback{
+		Hostname: "desktop",
+		OS:       "linux",
+		Arch:     "amd64",
+		Bind:     u.Hostname(),
+		Port:     agentPort,
+		MAC:      "AA:BB:CC:DD:EE:FF",
+	})
+	doneResp, err := http.Post(baseURL+"/done", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /done failed: %v", err)
+	}
+	doneResp.Body.Close()
+
+	if err := <-errCh; err == nil {
+		t.Fatal("expected verification failure")
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := saved.FindHost("desktop")
+	if host.OnSleep == nil || host.OnSleep.Type != "ssh" {
+		t.Fatalf("failed setup modified host: %+v", host.OnSleep)
 	}
 }

@@ -13,3 +13,7 @@ func isWindowsElevated() bool {
 func elevateWindows(string, []string) error {
 	return nil
 }
+
+func suspendWindows() error {
+	return nil
+}
