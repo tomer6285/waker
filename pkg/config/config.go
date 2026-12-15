@@ -378,6 +378,19 @@ func (c *Config) DeleteHost(name string) bool {
 	return false
 }
 
+// MoveHost swaps the host at index with the host at index+delta.
+// It returns true if the move succeeded, or false if out of bounds.
+func (c *Config) MoveHost(index, delta int) bool {
+	target := index + delta
+	if delta == 0 || index < 0 || index >= len(c.Hosts) || target < 0 || target >= len(c.Hosts) {
+		return false
+	}
+	hosts := append([]HostConfig(nil), c.Hosts...)
+	hosts[index], hosts[target] = hosts[target], hosts[index]
+	c.Hosts = hosts
+	return true
+}
+
 // Validate single HostConfig
 func (h *HostConfig) Validate() error {
 	if strings.TrimSpace(h.Name) == "" {
