@@ -19,7 +19,7 @@ func suspendSystem() error {
 	case "darwin":
 		return exec.Command("osascript", "-e", "tell application \"System Events\" to sleep").Run()
 	case "windows":
-		return exec.Command("rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0").Run()
+		return suspendWindows()
 	default:
 		return fmt.Errorf("unsupported OS: %s", runtime.GOOS)
 	}

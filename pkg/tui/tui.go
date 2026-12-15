@@ -605,6 +605,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
+		case "shift+up":
+			if m.mode == ModeList {
+				return m.moveSelectedHost(-1), nil
+			}
+
+		case "shift+down":
+			if m.mode == ModeList {
+				return m.moveSelectedHost(1), nil
+			}
+
 		case "w": // Wake
 			host := m.selectedHost()
 			if host != nil {
@@ -1270,6 +1280,29 @@ func (m *Model) selectedHost() *config.HostConfig {
 	return &hosts[m.cursor]
 }
 
+func (m Model) moveSelectedHost(delta int) Model {
+	if m.sortOnline {
+		m.addLog("Disable sort online-first ('o') before reordering hosts")
+		return m
+	}
+	if strings.TrimSpace(m.filterText) != "" {
+		m.addLog("Clear filter before reordering hosts")
+		return m
+	}
+	prevHosts := m.cfg.Hosts
+	if !m.cfg.MoveHost(m.cursor, delta) {
+		return m
+	}
+	prevCursor := m.cursor
+	m.cursor += delta
+	if err := m.cfg.Save(m.configPath); err != nil {
+		m.cfg.Hosts = prevHosts
+		m.cursor = prevCursor
+		m.addLog(fmt.Sprintf("Failed to save host order: %v", err))
+	}
+	return m
+}
+
 func (m Model) View() string {
 	if m.width == 0 {
 		m.width = 80
@@ -1283,6 +1316,14 @@ func (m Model) View() string {
 	if m.tsStartupErr != nil {
 		return titleStyle.Render("WAKER") + "\n\n" + errorStyle.Render("Tailscale connection failed") +
 			"\n" + m.tsStartupErr.Error() + "\n\n[r] Retry  [q] Quit\n"
+	}
+	if m.refreshing && m.mode == ModeList && m.confirmWakeHost == nil && m.confirmSleepHost == "" {
+		return titleStyle.Render("WAKER") + "\n\n" +
+			panelStyle.Width(m.width-4).Render(
+				m.spinner.View()+" Checking hosts...\n\n"+
+					hintStyle.Render("Probing configured hosts for live status. This takes a couple of seconds."),
+			) + "\n\n" +
+			headerStyle.Render("[s] Settings  [l] Logs  [?] Help  [q] Quit")
 	}
 
 	var sb strings.Builder
@@ -1298,9 +1339,6 @@ func (m Model) View() string {
 		}
 	}
 	headerRight = fmt.Sprintf("[%d/%d online] [s settings | ? help | q quit]", onlineCount, len(m.cfg.Hosts))
-	if m.refreshing {
-		headerRight = m.spinner.View() + " Checking hosts (showing saved status)..."
-	}
 	sb.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, title, " ", headerStyle.Render(headerRight)))
 	sb.WriteString("\n\n")
 
@@ -1444,9 +1482,49 @@ func (m Model) viewListAndDetail() string {
 	sb.WriteString("\n")
 
 	// Footer hotkeys
-	sb.WriteString(headerStyle.Render("[Enter] Wake/Connect  [c] Connect  [w] Wake  [z] Sleep  [s] Settings  [a] Add  [e] Edit  [d] Delete  [r] Refresh"))
+	hotkeys := []string{
+		"[Enter] Wake/Connect",
+		"[c] Connect",
+		"[w] Wake",
+		"[z] Sleep",
+		"[Shift+↑/↓] Move",
+		"[s] Settings",
+		"[a] Add",
+		"[e] Edit",
+		"[d] Delete",
+		"[r] Refresh",
+	}
+	maxFooterWidth := m.width - 2
+	if maxFooterWidth <= 0 {
+		maxFooterWidth = 78
+	}
+	sb.WriteString(headerStyle.Render(wrapHotkeyItems(hotkeys, maxFooterWidth)))
 
 	return sb.String()
+}
+
+func wrapHotkeyItems(items []string, maxWidth int) string {
+	const sep = "  "
+	var lines []string
+	var current string
+
+	for _, item := range items {
+		if current == "" {
+			current = item
+			continue
+		}
+		candidate := current + sep + item
+		if lipgloss.Width(candidate) <= maxWidth {
+			current = candidate
+		} else {
+			lines = append(lines, current)
+			current = item
+		}
+	}
+	if current != "" {
+		lines = append(lines, current)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatLastSeen(elapsed time.Duration) string {
@@ -1625,6 +1703,8 @@ func (m Model) viewHelp() string {
 Navigation:
   j / down       Move selection down
   k / up         Move selection up
+  shift+up       Move selected host up
+  shift+down     Move selected host down
   /              Filter hosts by name or IP
   o              Toggle sort online-first
   r              Refresh presence status immediately

@@ -11,11 +11,52 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/tomer/waker/pkg/agentinstall"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
+
+var (
+	modPowrProf         = windows.NewLazySystemDLL("powrprof.dll")
+	procSetSuspendState = modPowrProf.NewProc("SetSuspendState")
+)
+
+func enableShutdownPrivilege() error {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &token); err != nil {
+		return err
+	}
+	defer token.Close()
+	var luid windows.LUID
+	name, err := windows.UTF16PtrFromString("SeShutdownPrivilege")
+	if err != nil {
+		return err
+	}
+	if err := windows.LookupPrivilegeValue(nil, name, &luid); err != nil {
+		return err
+	}
+	tp := windows.Tokenprivileges{
+		PrivilegeCount: 1,
+		Privileges: [1]windows.LUIDAndAttributes{{
+			Luid:       luid,
+			Attributes: windows.SE_PRIVILEGE_ENABLED,
+		}},
+	}
+	return windows.AdjustTokenPrivileges(token, false, &tp, uint32(unsafe.Sizeof(tp)), nil, nil)
+}
+
+func suspendWindows() error {
+	if err := enableShutdownPrivilege(); err != nil {
+		return fmt.Errorf("enable SeShutdownPrivilege: %w", err)
+	}
+	r1, _, err := procSetSuspendState.Call(0, 1, 0)
+	if r1 == 0 {
+		return fmt.Errorf("SetSuspendState failed: %w", err)
+	}
+	return nil
+}
 
 type wakerService struct {
 	bind  string

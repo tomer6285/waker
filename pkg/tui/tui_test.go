@@ -534,8 +534,12 @@ func TestInitialPresenceRefresh(t *testing.T) {
 	m, _, _ := setupTestModel(t, false)
 	// No checks are needed for this test; the initial poll still saves and updates status.
 	m.cfg.Hosts[0].IP = ""
-	if !strings.Contains(m.View(), "showing saved status") {
-		t.Fatal("initial view must identify cached status")
+	initialView := m.View()
+	if !strings.Contains(initialView, "Checking hosts...") {
+		t.Fatal("initial view must show loading screen while probing hosts")
+	}
+	if strings.Contains(initialView, "test-host") {
+		t.Fatal("initial view must not show stale host status while probing hosts")
 	}
 	cmds := m.Init()().(tea.BatchMsg)
 	if len(cmds) != 4 {
@@ -547,8 +551,11 @@ func TestInitialPresenceRefresh(t *testing.T) {
 	}
 	updated, _ := m.Update(msg)
 	m = updated.(Model)
-	if m.refreshing || strings.Contains(m.View(), "showing saved status") {
-		t.Fatal("refresh indicator remained after initial poll")
+	if m.refreshing || strings.Contains(m.View(), "Checking hosts...") {
+		t.Fatal("loading screen remained after initial poll")
+	}
+	if !strings.Contains(m.View(), "test-host") {
+		t.Fatal("host list did not appear after initial poll")
 	}
 }
 
@@ -581,7 +588,7 @@ func TestTailscaleStartupGatesHostsAndSupportsRetry(t *testing.T) {
 	if client.upCalls != 1 || m.tsStarting || m.tsStartupErr != nil {
 		t.Fatal("retry did not connect")
 	}
-	if !strings.Contains(m.View(), "showing saved status") {
+	if !strings.Contains(m.View(), "Checking hosts...") {
 		t.Fatal("host list should refresh after connection")
 	}
 	if cmds := cmd().(tea.BatchMsg); len(cmds) != 3 {
@@ -669,5 +676,105 @@ func TestSleepCommandStatus(t *testing.T) {
 				t.Fatal("missing sleeping status in host list")
 			}
 		})
+	}
+}
+
+func TestReorderHostsWithShiftArrows(t *testing.T) {
+	m, _, cfgPath := setupTestModel(t, false)
+	m.cfg.Hosts = []config.HostConfig{
+		{Name: "alpha", MAC: "AA:BB:CC:DD:EE:01", IP: "192.168.1.11"},
+		{Name: "beta", MAC: "AA:BB:CC:DD:EE:02", IP: "192.168.1.12"},
+		{Name: "gamma", MAC: "AA:BB:CC:DD:EE:03", IP: "192.168.1.13"},
+	}
+	if err := m.cfg.Save(cfgPath); err != nil {
+		t.Fatalf("failed to save initial config: %v", err)
+	}
+
+	// Shift+Up at top boundary is a no-op.
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyShiftUp})
+	m = updated.(Model)
+	if m.cursor != 0 || m.cfg.Hosts[0].Name != "alpha" {
+		t.Fatalf("unexpected state after Shift+Up at top: cursor=%d first=%s", m.cursor, m.cfg.Hosts[0].Name)
+	}
+
+	// Shift+Down moves alpha to index 1 and keeps it selected.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m = updated.(Model)
+	if m.cursor != 1 {
+		t.Fatalf("expected cursor 1 after Shift+Down, got %d", m.cursor)
+	}
+	if m.cfg.Hosts[0].Name != "beta" || m.cfg.Hosts[1].Name != "alpha" || m.cfg.Hosts[2].Name != "gamma" {
+		t.Fatalf("unexpected host order after Shift+Down: %+v", m.cfg.Hosts)
+	}
+
+	// Verify order persisted to disk.
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("failed to reload config: %v", err)
+	}
+	if reloaded.Hosts[0].Name != "beta" || reloaded.Hosts[1].Name != "alpha" || reloaded.Hosts[2].Name != "gamma" {
+		t.Fatalf("persisted order mismatch: %+v", reloaded.Hosts)
+	}
+
+	// Shift+Down again moves alpha to index 2.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m = updated.(Model)
+	if m.cursor != 2 || m.cfg.Hosts[2].Name != "alpha" {
+		t.Fatalf("expected alpha at index 2, got cursor=%d order=%+v", m.cursor, m.cfg.Hosts)
+	}
+
+	// Shift+Down at bottom boundary is a no-op.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m = updated.(Model)
+	if m.cursor != 2 || m.cfg.Hosts[2].Name != "alpha" {
+		t.Fatalf("unexpected state after Shift+Down at bottom: cursor=%d order=%+v", m.cursor, m.cfg.Hosts)
+	}
+
+	// Shift+Up moves alpha back to index 1.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftUp})
+	m = updated.(Model)
+	if m.cursor != 1 || m.cfg.Hosts[1].Name != "alpha" {
+		t.Fatalf("expected alpha at index 1 after Shift+Up, got cursor=%d order=%+v", m.cursor, m.cfg.Hosts)
+	}
+
+	// Reordering is blocked while sortOnline is enabled.
+	m.sortOnline = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftUp})
+	m = updated.(Model)
+	if m.cursor != 1 || m.cfg.Hosts[1].Name != "alpha" {
+		t.Fatalf("expected no reorder when sortOnline is enabled")
+	}
+	m.sortOnline = false
+
+	// Reordering is blocked while a filter is active.
+	m.filterText = "alpha"
+	m.cursor = 0
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m = updated.(Model)
+	if m.cfg.Hosts[1].Name != "alpha" {
+		t.Fatalf("expected no reorder while filter is active")
+	}
+}
+
+func TestFooterHotkeysWrapToWidth(t *testing.T) {
+	m, _, _ := setupTestModel(t, false)
+	m.width = 80
+	out := m.viewListAndDetail()
+
+	for _, item := range []string{
+		"[Enter] Wake/Connect",
+		"[Shift+↑/↓] Move",
+		"[d] Delete",
+		"[r] Refresh",
+	} {
+		if !strings.Contains(out, item) {
+			t.Fatalf("expected footer to contain %q intact, got:\n%s", item, out)
+		}
+	}
+
+	for _, line := range strings.Split(out, "\n") {
+		if lipgloss.Width(line) > m.width {
+			t.Fatalf("line exceeds width %d (got %d): %q", m.width, lipgloss.Width(line), line)
+		}
 	}
 }

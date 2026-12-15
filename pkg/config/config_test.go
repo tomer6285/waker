@@ -291,3 +291,37 @@ func TestSampleRemoteConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveHost(t *testing.T) {
+	cfg := &Config{
+		Hosts: []HostConfig{
+			{Name: "alpha", MAC: "AA:BB:CC:DD:EE:01"},
+			{Name: "beta", MAC: "AA:BB:CC:DD:EE:02"},
+			{Name: "gamma", MAC: "AA:BB:CC:DD:EE:03"},
+		},
+	}
+
+	if cfg.MoveHost(0, -1) {
+		t.Fatal("expected MoveHost(0, -1) to return false")
+	}
+	if cfg.MoveHost(2, 1) {
+		t.Fatal("expected MoveHost(2, 1) to return false")
+	}
+	if cfg.MoveHost(1, 0) {
+		t.Fatal("expected MoveHost(1, 0) to return false")
+	}
+
+	if !cfg.MoveHost(0, 1) {
+		t.Fatal("expected MoveHost(0, 1) to succeed")
+	}
+	if cfg.Hosts[0].Name != "beta" || cfg.Hosts[1].Name != "alpha" || cfg.Hosts[2].Name != "gamma" {
+		t.Fatalf("unexpected host order after moving down: %+v", cfg.Hosts)
+	}
+
+	if !cfg.MoveHost(2, -1) {
+		t.Fatal("expected MoveHost(2, -1) to succeed")
+	}
+	if cfg.Hosts[0].Name != "beta" || cfg.Hosts[1].Name != "gamma" || cfg.Hosts[2].Name != "alpha" {
+		t.Fatalf("unexpected host order after moving up: %+v", cfg.Hosts)
+	}
+}
